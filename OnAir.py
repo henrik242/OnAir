@@ -6,11 +6,14 @@ import argparse
 import configparser
 import ctypes
 import ctypes.util
+import errno
 import json
 import os
 import shutil
 import signal
+import socket
 import ssl
+import struct
 import threading
 import time
 import urllib.error
@@ -42,10 +45,11 @@ from AppKit import (
     NSTextField,
     NSTextView,
     NSView,
+    NSWorkspace,
     NSWindowStyleMaskClosable,
     NSWindowStyleMaskTitled,
 )
-from Foundation import NSMakeRange, NSMutableAttributedString, NSObject
+from Foundation import NSURL, NSMakeRange, NSMutableAttributedString, NSObject
 from PyObjCTools import AppHelper
 from rumps.text_field import Editing
 
@@ -60,6 +64,32 @@ ICON_ACTIVE = "onair.png"
 
 VERSION = "3.0.4"
 GITHUB_URL = "https://github.com/henrik242/OnAir"
+LOCAL_NETWORK_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+
+
+# --- local network privacy --------------------------------------------------
+
+
+def _mdns_query(name: str) -> bytes:
+    labels = b"".join(bytes([len(part)]) + part.encode() for part in name.split("."))
+    return struct.pack("!6H", 0, 0, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!2H", 12, 1)  # PTR, IN
+
+
+def local_network_blocked() -> bool:
+    """True if macOS Local Network privacy is blocking this app.
+
+    A blocked app gets EHOSTUNREACH when sending to the mDNS multicast group.
+    This can happen even while System Settings shows OnAir as allowed, when
+    macOS's permission cache gets stuck.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.sendto(_mdns_query("_homey._tcp.local"), ("224.0.0.251", 5353))
+    except OSError as err:
+        return err.errno == errno.EHOSTUNREACH
+    finally:
+        sock.close()
+    return False
 
 
 # --- camera usage via CoreMediaIO -------------------------------------------
@@ -228,7 +258,9 @@ class SettingsDialog(NSObject):
         self.status.setStringValue_("Searching the network for a Homey…")
 
         def worker() -> None:
-            AppHelper.callAfter(self._detected, OnAir.discover_homey())
+            address = OnAir.discover_homey()
+            blocked = address is None and local_network_blocked()
+            AppHelper.callAfter(self._detected, address, blocked)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -241,12 +273,15 @@ class SettingsDialog(NSObject):
     # --- helpers --------------------------------------------------------------
 
     @objc.python_method
-    def _detected(self, address: str | None) -> None:
+    def _detected(self, address: str | None, blocked: bool) -> None:
         self.detect_button.setEnabled_(True)
         if address:
             self.address.setStringValue_(address)
             self.status.setStringValue_("Found Homey at %s" % address)
             self._load_lights()
+        elif blocked:
+            self.status.setStringValue_("macOS is blocking local network access.")
+            self.onair.warn_local_network()
         else:
             self.status.setStringValue_("No Homey found. Enter its address manually.")
 
@@ -266,11 +301,13 @@ class SettingsDialog(NSObject):
         self._set_lights([], "Loading lights…")
 
         def worker() -> None:
+            blocked = False
             try:
                 devices, error = self.onair.homey_onoff_devices(address, token), None
             except (urllib.error.URLError, OSError, ValueError) as err:
                 devices, error = None, err
-            AppHelper.callAfter(self._lights_loaded, generation, devices, error)
+                blocked = local_network_blocked()
+            AppHelper.callAfter(self._lights_loaded, generation, devices, error, blocked)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -280,10 +317,15 @@ class SettingsDialog(NSObject):
         generation: int,
         devices: list[tuple[str, str]] | None,
         error: Exception | None,
+        blocked: bool,
     ) -> None:
         if generation != self.generation:
             return
-        if error is not None:
+        if blocked:
+            self._set_lights([], "(could not reach Homey)")
+            self.status.setStringValue_("macOS is blocking local network access.")
+            self.onair.warn_local_network()
+        elif error is not None:
             self._set_lights([], "(could not reach Homey)")
             self.status.setStringValue_("Could not reach Homey: %s" % error)
         elif not devices:
@@ -317,7 +359,9 @@ class SettingsDialog(NSObject):
 class OnAir:
     def __init__(self) -> None:
         self.args = self.parse_args()
-        self.air_on = False
+        self.air_on = False  # a camera (or the user) wants the light on
+        self.light_on = False  # Homey confirmed the light is on
+        self._local_network_warned = False
         self.menubar_blinker_active = False
         self.camera_state_updater_active = True
         self._about_window = None
@@ -328,7 +372,7 @@ class OnAir:
         self.app = rumps.App("OnAir", icon=ICON_IDLE, template=True)
 
         self.menuStatus = rumps.MenuItem("Homey: not configured")
-        self.menuToggle = rumps.MenuItem("Turn on", callback=self.on_air)
+        self.menuToggle = rumps.MenuItem("Turn on", callback=self.toggle)
         self.menuSettings = rumps.MenuItem("Settings…", callback=self.open_settings)
 
         self.app.menu = [
@@ -369,8 +413,39 @@ class OnAir:
         # background threads, so route their menu/icon changes to the main thread.
         AppHelper.callAfter(apply)
 
-    def _set_status(self, title: str) -> None:
-        self._ui(lambda: setattr(self.menuStatus, "title", title))
+    def _set_status(self, title: str, callback: Callable[[Any], None] | None = None) -> None:
+        def apply() -> None:
+            self.menuStatus.title = title
+            self.menuStatus.set_callback(callback)
+
+        self._ui(apply)
+
+    def warn_local_network(self) -> None:
+        """Explain that macOS is blocking local network access, once per occurrence.
+
+        Must run on the main thread. The status item stays clickable to show it again.
+        """
+        self.menuStatus.title = "Homey: blocked by macOS (click for fix)"
+        self.menuStatus.set_callback(self.show_local_network_help)
+        if not self._local_network_warned:
+            self._local_network_warned = True
+            self.show_local_network_help()
+
+    def show_local_network_help(self, _: Any = None) -> None:
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("macOS is blocking OnAir from the local network")
+        alert.setInformativeText_(
+            "OnAir cannot reach your Homey because macOS's Local Network permission "
+            "is not in effect, even if OnAir is listed as allowed.\n\n"
+            "To fix it, go to System Settings -> Privacy & Security -> Local Network, "
+            "turn OnAir off and on again, then quit and restart OnAir. "
+            "If that does not help, restart the Mac."
+        )
+        alert.addButtonWithTitle_("Open Settings")
+        alert.addButtonWithTitle_("OK")
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        if alert.runModal() == NSAlertFirstButtonReturn:
+            NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(LOCAL_NETWORK_SETTINGS_URL))
 
     def show_about(self, callback_sender: Any = None) -> None:
         # A non-modal floating panel, not NSAlert.runModal(): a modal loop blocks
@@ -427,38 +502,45 @@ class OnAir:
 
     # --- camera / light state -------------------------------------------------
 
-    def on_air(self, callback_sender: Any = None) -> None:
-        if self.air_on:
+    def toggle(self, callback_sender: Any = None) -> None:
+        if self.light_on:
+            self.off_air()
             return
-        self.air_on = True
+        manual = not self.air_on
+        self.on_air()
+        if manual and not self.light_on:
+            # No camera is on and the light did not come on, so don't blink.
+            self.air_on = False
+            self.menubar_blinker_active = False
+
+    def on_air(self, callback_sender: Any = None) -> None:
+        if self.air_on and self.light_on:
+            return
         self.log("on_air()")
-        self.homey_set(True)
-
-        self.menubar_blinker_active = True
-        threading.Thread(target=self.menubar_blinker, daemon=True).start()
-
-        def apply() -> None:
-            self.menuToggle.title = "Turn off"
-            self.menuToggle.set_callback(callback=self.off_air)
-
-        self._ui(apply)
-        self.log("on_air() done")
+        if not self.air_on:
+            self.air_on = True
+            self.menubar_blinker_active = True
+            threading.Thread(target=self.menubar_blinker, daemon=True).start()
+        # Retried from the menu if Homey did not confirm.
+        if self.homey_set(True):
+            self.light_on = True
+        self._update_toggle()
+        self.log("on_air() done, light_on=%s" % self.light_on)
 
     def off_air(self, callback_sender: Any = None) -> None:
-        if not self.air_on:
+        if not (self.air_on or self.light_on):
             return
-        self.air_on = False
         self.log("off_air()")
-        self.homey_set(False)
-
+        self.air_on = False
         self.menubar_blinker_active = False
+        if self.homey_set(False):
+            self.light_on = False
+        self._update_toggle()
+        self.log("off_air() done, light_on=%s" % self.light_on)
 
-        def apply() -> None:
-            self.menuToggle.title = "Turn on"
-            self.menuToggle.set_callback(callback=self.on_air)
-
-        self._ui(apply)
-        self.log("off_air() done")
+    def _update_toggle(self) -> None:
+        title = "Turn off" if self.light_on else "Turn on"
+        self._ui(lambda: setattr(self.menuToggle, "title", title))
 
     def _show_idle_icon(self) -> None:
         def apply() -> None:
@@ -517,23 +599,30 @@ class OnAir:
             payload = resp.read().decode("utf-8")
             return json.loads(payload) if payload else None
 
-    def homey_set(self, on: bool) -> None:
+    def homey_set(self, on: bool) -> bool:
+        """Switch the light. True only if Homey accepted the change."""
         self.log("homey_set(%s)" % on)
         if not self.homey_configured():
             self.update_status()
             self.log("homey_set() skipped: not fully configured")
-            return
+            return False
         try:
             self.homey_request(
                 "/api/manager/devices/device/%s/capability/onoff" % self.args.device,
                 method="PUT",
                 body={"value": bool(on)},
             )
-            self._set_status("Homey: connected")
-            self.log("homey_set() done")
         except (urllib.error.URLError, OSError, ValueError) as err:
-            self._set_status("Homey: error (%s)" % err)
             self.log("homey_set() failed: %s" % err)
+            if local_network_blocked():
+                self._ui(self.warn_local_network)
+            else:
+                self._set_status("Homey: error (%s)" % err)
+            return False
+        self._local_network_warned = False
+        self._set_status("Homey: connected")
+        self.log("homey_set() done")
+        return True
 
     def homey_onoff_devices(self, address: str | None = None, token: str | None = None) -> list[tuple[str, str]]:
         """Return a sorted list of (name, device_id) for devices with an onoff capability."""
