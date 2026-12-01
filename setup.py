@@ -20,6 +20,8 @@ OPTIONS = {
         "NSLocalNetworkUsageDescription": "OnAir looks for your Homey Pro on the local network.",
         "NSBonjourServices": ["_homey._tcp"],
     },
+    # Apple Silicon only; the Makefile also strips Intel code from bundled libraries.
+    "arch": "arm64",
     "packages": ["rumps", "zeroconf", "ifaddr"],
     # tkinter is unused but gets pulled in transitively; python.org's Tcl/Tk 9
     # frameworks contain static stub libs that make py2app's codesign fail.
