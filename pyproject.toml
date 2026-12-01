@@ -13,6 +13,7 @@ app = [
 ]
 dev = [
     "black",
+    "pytest",
     "py2app",
     "pyright",
 ]

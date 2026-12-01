@@ -1,7 +1,7 @@
 # uv run creates and syncs .venv from uv.lock; --locked fails if the lock is stale.
 RUN := uv run --locked
 
-default: typecheck
+default: typecheck test
 	$(RUN) python setup.py py2app
 
 # Run from source using the project venv (the system Python has no rumps).
@@ -23,4 +23,7 @@ format:
 typecheck:
 	$(RUN) pyright
 
-.PHONY: default run debug archive clean format typecheck
+test:
+	$(RUN) pytest -q
+
+.PHONY: default run debug archive clean format typecheck test
